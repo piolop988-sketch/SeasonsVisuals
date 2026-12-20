@@ -1,0 +1,1078 @@
+name: Seasons Visuals Builder
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create Minecraft project
+        shell: bash
+        run: |
+          mkdir -p src/main/java/ru/seasons
+          mkdir -p src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven {
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'SeasonsVisuals'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3G
+          org.gradle.parallel=true
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.6.12'
+          }
+
+          version = '1.0.0'
+          group = 'ru.seasons'
+
+          base {
+              archivesName = 'SeasonsVisuals-Fabric-1.20.1'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.20.1'
+              mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.92.2+1.20.1'
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_17
+              targetCompatibility = JavaVersion.VERSION_17
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 17
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "seasonsvisuals",
+            "version": "1.0.0",
+            "name": "Seasons Visuals",
+            "description": "Four atmospheric seasons with animated visual effects.",
+            "environment": "client",
+            "license": "MIT",
+            "authors": ["Seasons Visuals"],
+            "entrypoints": {
+              "client": [
+                "ru.seasons.SeasonsVisuals"
+              ]
+            },
+            "depends": {
+              "fabricloader": ">=0.15.0",
+              "fabric-api": "*",
+              "minecraft": "1.20.1",
+              "java": ">=17"
+            }
+          }
+          EOF
+
+      - name: Create Seasons Visuals mod
+        shell: bash
+        run: |
+          cat > src/main/java/ru/seasons/SeasonsVisuals.java <<'EOF'
+          package ru.seasons;
+
+          import com.mojang.blaze3d.systems.RenderSystem;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.ColorProviderRegistry;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.color.world.BiomeColors;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.render.*;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.RotationAxis;
+          import net.minecraft.util.math.Vec3d;
+          import net.minecraft.world.Heightmap;
+          import net.minecraft.world.World;
+          import org.joml.Matrix4f;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.LocalDate;
+          import java.util.Properties;
+          import java.util.Random;
+
+          public class SeasonsVisuals implements ClientModInitializer {
+
+              private static final MinecraftClient MC =
+                      MinecraftClient.getInstance();
+
+              private static final Path CONFIG =
+                      FabricLoader.getInstance().getConfigDir()
+                              .resolve("seasonsvisuals.properties");
+
+              private static final int MAX = 420;
+
+              private static final Flake[] FLAKES = new Flake[MAX];
+
+              private static final int[] AMOUNTS = {
+                      70, 160, 280, 420
+              };
+
+              private static final String[] QUALITY = {
+                      "Низкое", "Среднее", "Высокое", "Ультра"
+              };
+
+              private static final String[] NAMES = {
+                      "Автоматически",
+                      "Новогодний",
+                      "Весенний",
+                      "Летний",
+                      "Осенний",
+                      "Выключено"
+              };
+
+              private static final int[] ACCENTS = {
+                      0xB8AAFF,
+                      0xA7DDFF,
+                      0xFFACD4,
+                      0xB2EC75,
+                      0xFFA257,
+                      0xAAAAAA
+              };
+
+              private static final int[] LEAVES = {
+                      0xFFFFFF,
+                      0xD4E9F6,
+                      0xFFACCE,
+                      0x5FC74D,
+                      0xEE812B
+              };
+
+              private static final int[] GRASS = {
+                      0xFFFFFF,
+                      0xB9D6DD,
+                      0xACE986,
+                      0x77CE49,
+                      0xCDA34E
+              };
+
+              private static final int[] ORANGE = {
+                      0xFF973D,
+                      0xC74227,
+                      0xFFCB52,
+                      0xE96426,
+                      0xAF4925
+              };
+
+              private static int mode = 0;
+              private static volatile int season = 1;
+              private static int quality = 2;
+              private static volatile boolean colors = true;
+              private static boolean particles = true;
+              private static int timer = 0;
+
+              private static KeyBinding menu;
+
+              private record Flake(
+                      double x, double y, double z,
+                      double phase, double speed, float size
+              ) {}
+
+              private static final String[] SNOW = {
+                      "....#....",
+                      ".#..#..#.",
+                      "..#.#.#..",
+                      "...###...",
+                      "#########",
+                      "...###...",
+                      "..#.#.#..",
+                      ".#..#..#.",
+                      "....#...."
+              };
+
+              private static final String[] PETAL = {
+                      ".##.##.",
+                      "#######",
+                      "#######",
+                      ".#####.",
+                      "..###..",
+                      "...#..."
+              };
+
+              private static final String[] LEAF = {
+                      "...#...",
+                      "..###..",
+                      ".#####.",
+                      "#######",
+                      ".#####.",
+                      "..###..",
+                      "...#...",
+                      "...#..."
+              };
+
+              private static final String[] STAR = {
+                      "...#...",
+                      "...#...",
+                      "..###..",
+                      "#######",
+                      "..###..",
+                      "...#...",
+                      "...#..."
+              };
+
+              private static final String[] BUTTERFLY = {
+                      ".##...##.",
+                      "####.####",
+                      "#########",
+                      ".#######.",
+                      ".###.###.",
+                      "..##.##.."
+              };
+
+              private static final String[] DOT = {
+                      ".#.",
+                      "###",
+                      ".#."
+              };
+
+              @Override
+              public void onInitializeClient() {
+
+                  load();
+                  season = selected();
+
+                  Random random = new Random(20261225L);
+
+                  for (int i = 0; i < MAX; i++) {
+
+                      FLAKES[i] = new Flake(
+                              random.nextDouble() * 38,
+                              random.nextDouble() * 18,
+                              random.nextDouble() * 38,
+                              random.nextDouble() * 6.283,
+                              0.5 + random.nextDouble(),
+                              0.11f + random.nextFloat() * 0.16f
+                      );
+                  }
+
+                  menu = KeyBindingHelper.registerKeyBinding(
+                          new KeyBinding(
+                                  "Открыть меню сезонов",
+                                  InputUtil.Type.KEYSYM,
+                                  GLFW.GLFW_KEY_F8,
+                                  "Seasons Visuals"
+                          )
+                  );
+
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+
+                      while (menu.wasPressed()) {
+                          if (client.player != null) {
+                              client.setScreen(new Menu());
+                          }
+                      }
+
+                      if (++timer >= 1200) {
+                          timer = 0;
+
+                          int actual = selected();
+
+                          if (actual != season) {
+                              season = actual;
+                              reload();
+                          }
+                      }
+                  });
+
+                  registerColors();
+
+                  WorldRenderEvents.AFTER_ENTITIES.register(
+                          SeasonsVisuals::renderWorld
+                  );
+              }
+
+              private static int selected() {
+
+                  if (mode != 0) return mode;
+
+                  return switch (LocalDate.now().getMonthValue()) {
+                      case 12, 1, 2 -> 1;
+                      case 3, 4, 5 -> 2;
+                      case 6, 7, 8 -> 3;
+                      default -> 4;
+                  };
+              }
+
+              private static void reload() {
+
+                  if (MC.world != null) {
+                      MC.worldRenderer.reload();
+                  }
+              }
+
+              private static void apply(int value) {
+
+                  mode = value;
+                  season = selected();
+
+                  save();
+                  reload();
+              }
+
+              private static int blend(int first, int second, float t) {
+
+                  int r = (int) (
+                          ((first >> 16) & 255) * (1 - t)
+                          + ((second >> 16) & 255) * t
+                  );
+
+                  int g = (int) (
+                          ((first >> 8) & 255) * (1 - t)
+                          + ((second >> 8) & 255) * t
+                  );
+
+                  int b = (int) (
+                          (first & 255) * (1 - t)
+                          + (second & 255) * t
+                  );
+
+                  return (r << 16) | (g << 8) | b;
+              }
+
+              private static void registerColors() {
+
+                  ColorProviderRegistry.BLOCK.register(
+                          (state, world, pos, tint) -> {
+
+                              int original = world != null && pos != null
+                                      ? BiomeColors.getFoliageColor(world, pos)
+                                      : 0x48B518;
+
+                              int s = season;
+
+                              if (!colors || s == 5) return original;
+
+                              int target = LEAVES[s];
+
+                              if (s == 4 && pos != null) {
+
+                                  int index = Math.floorMod(
+                                          (pos.getX() >> 3) * 31
+                                          + (pos.getZ() >> 3),
+                                          ORANGE.length
+                                  );
+
+                                  target = ORANGE[index];
+                              }
+
+                              return blend(original, target, 0.83f);
+                          },
+
+                          Blocks.OAK_LEAVES,
+                          Blocks.DARK_OAK_LEAVES,
+                          Blocks.ACACIA_LEAVES,
+                          Blocks.JUNGLE_LEAVES,
+                          Blocks.MANGROVE_LEAVES
+                  );
+
+                  ColorProviderRegistry.BLOCK.register(
+                          (state, world, pos, tint) -> {
+
+                              boolean spruce =
+                                      state.isOf(Blocks.SPRUCE_LEAVES);
+
+                              int original = spruce
+                                      ? 0x619961
+                                      : 0x80A755;
+
+                              int s = season;
+
+                              if (!colors || s == 5) return original;
+
+                              int target = spruce
+                                      ? switch (s) {
+                                          case 1 -> 0xC4DFE8;
+                                          case 2 -> 0x76B677;
+                                          case 3 -> 0x388752;
+                                          default -> 0x728954;
+                                      }
+                                      : LEAVES[s];
+
+                              return blend(original, target, 0.79f);
+                          },
+
+                          Blocks.SPRUCE_LEAVES,
+                          Blocks.BIRCH_LEAVES
+                  );
+
+                  ColorProviderRegistry.BLOCK.register(
+                          (state, world, pos, tint) -> {
+
+                              int original = world != null && pos != null
+                                      ? BiomeColors.getGrassColor(world, pos)
+                                      : 0x91BD59;
+
+                              int s = season;
+
+                              if (!colors || s == 5) return original;
+
+                              return blend(original, GRASS[s], 0.66f);
+                          },
+
+                          Blocks.GRASS_BLOCK,
+                          Blocks.GRASS,
+                          Blocks.TALL_GRASS,
+                          Blocks.FERN,
+                          Blocks.LARGE_FERN
+                  );
+              }
+
+              private static void renderWorld(
+                      WorldRenderContext context
+              ) {
+
+                  if (MC.world == null || MC.player == null) return;
+
+                  if (!particles || season == 5) return;
+
+                  if (!MC.world.getRegistryKey()
+                          .equals(World.OVERWORLD)) return;
+
+                  Camera camera = context.camera();
+                  Vec3d cam = camera.getPos();
+
+                  MatrixStack matrices = context.matrixStack();
+
+                  if (matrices == null) return;
+
+                  double time = (
+                          MC.world.getTime() + context.tickDelta()
+                  ) / 20.0;
+
+                  long day = MC.world.getTimeOfDay() % 24000L;
+
+                  boolean night = day > 12500 && day < 23500;
+
+                  RenderSystem.enableBlend();
+                  RenderSystem.defaultBlendFunc();
+                  RenderSystem.enableDepthTest();
+                  RenderSystem.depthMask(false);
+                  RenderSystem.disableCull();
+
+                  RenderSystem.setShader(
+                          GameRenderer::getPositionColorProgram
+                  );
+
+                  RenderSystem.setShaderColor(1, 1, 1, 1);
+
+                  Tessellator tess = Tessellator.getInstance();
+
+                  BufferBuilder buffer = tess.getBuffer();
+
+                  buffer.begin(
+                          VertexFormat.DrawMode.QUADS,
+                          VertexFormats.POSITION_COLOR
+                  );
+
+                  for (int i = 0; i < AMOUNTS[quality]; i++) {
+
+                      Flake p = FLAKES[i];
+
+                      double wave = Math.sin(time * 0.85 + p.phase);
+
+                      double x = wrap(
+                              p.x + time * 0.28 - cam.x, 38
+                      ) + wave * 0.55;
+
+                      double z = wrap(
+                              p.z - cam.z, 38
+                      ) + Math.cos(time * 0.7 + p.phase) * 0.55;
+
+                      double fall = switch (season) {
+                          case 1 -> 0.92;
+                          case 2 -> 0.45;
+                          case 3 -> -0.08;
+                          default -> 0.70;
+                      };
+
+                      double y = wrap(
+                              p.y - time * fall * p.speed - cam.y,
+                              18
+                      );
+
+                      double dist = Math.sqrt(x*x + y*y + z*z);
+
+                      if (dist > 18 || dist < 0.8) continue;
+
+                      int wx = MathHelper.floor(cam.x + x);
+                      int wz = MathHelper.floor(cam.z + z);
+
+                      int ground = MC.world.getTopY(
+                              Heightmap.Type.MOTION_BLOCKING_NO_LEAVES,
+                              wx,
+                              wz
+                      );
+
+                      if (cam.y + y < ground) continue;
+
+                      float alpha = (float) Math.min(
+                              1, (18 - dist) / 4
+                      );
+
+                      alpha *= (float) Math.min(
+                              1, Math.max(0, 9 - Math.abs(y))
+                      );
+
+                      double pulse = 0.5 + 0.5 * Math.sin(
+                              time * 2.4 + p.phase
+                      );
+
+                      String[] sprite = DOT;
+                      int color = 0xFFFFFF;
+                      float size = p.size;
+                      float width = 1.0f;
+
+                      float rotation = (float) (
+                              wave * 0.7 + time * 0.3
+                      );
+
+                      switch (season) {
+
+                          case 1 -> {
+
+                              if (i % 7 == 0) {
+
+                                  sprite = STAR;
+                                  color = 0xFFDB85;
+                                  size *= 0.7f;
+
+                                  alpha *= (float) (
+                                          0.3 + pulse * 0.7
+                                  );
+
+                              } else {
+
+                                  sprite = SNOW;
+
+                                  color = i % 3 == 0
+                                          ? 0xCBEAFF
+                                          : 0xF4FBFF;
+
+                                  size *= 0.85f;
+                              }
+                          }
+
+                          case 2 -> {
+
+                              if (i % 13 == 0) {
+
+                                  sprite = BUTTERFLY;
+                                  color = 0xFF86BE;
+
+                                  width = (float) (
+                                          0.25 + 0.75 * Math.abs(
+                                                  Math.sin(
+                                                          time * 8 + p.phase
+                                                  )
+                                          )
+                                  );
+
+                                  y += wave * 0.5;
+                                  rotation = (float) (wave * 0.2);
+
+                              } else if (i % 5 == 0) {
+
+                                  sprite = DOT;
+                                  color = 0xFFF2AB;
+                                  size *= 0.34f;
+
+                              } else {
+
+                                  sprite = PETAL;
+
+                                  color = i % 2 == 0
+                                          ? 0xFFACD1
+                                          : 0xFFE0ED;
+
+                                  width = (float) (
+                                          0.35 + Math.abs(wave) * 0.65
+                                  );
+                              }
+                          }
+
+                          case 3 -> {
+
+                              if (i % 9 == 0 && !night) {
+
+                                  sprite = BUTTERFLY;
+
+                                  color = switch ((i / 9) % 3) {
+                                      case 0 -> 0x72CBFF;
+                                      case 1 -> 0xFFCA54;
+                                      default -> 0xD79BFF;
+                                  };
+
+                                  width = (float) (
+                                          0.25 + 0.75 * Math.abs(
+                                                  Math.sin(
+                                                          time * 8 + p.phase
+                                                  )
+                                          )
+                                  );
+
+                                  y += wave * 0.6;
+                                  rotation = (float) (wave * 0.25);
+
+                              } else {
+
+                                  sprite = night ? STAR : DOT;
+
+                                  color = night
+                                          ? 0xE5FF85
+                                          : 0xFFE797;
+
+                                  size *= night ? 0.55f : 0.34f;
+
+                                  alpha *= (float) (
+                                          0.2 + pulse * 0.8
+                                  );
+
+                                  y += wave * 0.4;
+                              }
+                          }
+
+                          case 4 -> {
+
+                              if (i % 6 == 0) {
+
+                                  sprite = DOT;
+                                  color = 0xFFDE96;
+                                  size *= 0.4f;
+
+                              } else {
+
+                                  sprite = LEAF;
+                                  color = ORANGE[i % ORANGE.length];
+
+                                  rotation = (float) (
+                                          time * 0.9 + p.phase
+                                  );
+
+                                  width = (float) (
+                                          0.3 + Math.abs(wave) * 0.7
+                                  );
+                              }
+                          }
+                      }
+
+                      matrices.push();
+
+                      matrices.translate(x, y, z);
+
+                      matrices.multiply(camera.getRotation());
+
+                      matrices.multiply(
+                              RotationAxis.POSITIVE_Z.rotation(rotation)
+                      );
+
+                      matrices.scale(size * width, size, size);
+
+                      Matrix4f matrix =
+                              matrices.peek().getPositionMatrix();
+
+                      drawSprite(
+                              buffer,
+                              matrix,
+                              sprite,
+                              color,
+                              alpha
+                      );
+
+                      matrices.pop();
+                  }
+
+                  tess.draw();
+
+                  RenderSystem.depthMask(true);
+                  RenderSystem.enableCull();
+                  RenderSystem.disableBlend();
+              }
+
+              private static double wrap(double value, double range) {
+
+                  return value - Math.floor(
+                          value / range + 0.5
+                  ) * range;
+              }
+
+              private static void drawSprite(
+                      BufferBuilder buffer,
+                      Matrix4f matrix,
+                      String[] sprite,
+                      int color,
+                      float alpha
+              ) {
+
+                  int h = sprite.length;
+                  int w = sprite[0].length();
+
+                  int r = (color >> 16) & 255;
+                  int g = (color >> 8) & 255;
+                  int b = color & 255;
+
+                  int a = MathHelper.clamp(
+                          (int) (alpha * 245),
+                          0,
+                          255
+                  );
+
+                  for (int row = 0; row < h; row++) {
+
+                      String line = sprite[row];
+
+                      int col = 0;
+
+                      while (col < w) {
+
+                          if (line.charAt(col) != '#') {
+                              col++;
+                              continue;
+                          }
+
+                          int start = col;
+
+                          while (col < w && line.charAt(col) == '#') {
+                              col++;
+                          }
+
+                          float x1 = (float) start / w - 0.5f;
+                          float x2 = (float) col / w - 0.5f;
+
+                          float y1 = 0.5f - (float) row / h;
+                          float y2 = 0.5f - (float) (row + 1) / h;
+
+                          buffer.vertex(matrix, x1, y1, 0)
+                                  .color(r, g, b, a).next();
+
+                          buffer.vertex(matrix, x1, y2, 0)
+                                  .color(r, g, b, a).next();
+
+                          buffer.vertex(matrix, x2, y2, 0)
+                                  .color(r, g, b, a).next();
+
+                          buffer.vertex(matrix, x2, y1, 0)
+                                  .color(r, g, b, a).next();
+                      }
+                  }
+              }
+
+              private static void save() {
+
+                  try {
+
+                      Properties properties = new Properties();
+
+                      properties.setProperty("mode", "" + mode);
+                      properties.setProperty("quality", "" + quality);
+                      properties.setProperty("colors", "" + colors);
+                      properties.setProperty("particles", "" + particles);
+
+                      Files.createDirectories(CONFIG.getParent());
+
+                      try (var out = Files.newOutputStream(CONFIG)) {
+                          properties.store(out, "Seasons Visuals");
+                      }
+
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              private static void load() {
+
+                  if (!Files.exists(CONFIG)) return;
+
+                  try {
+
+                      Properties properties = new Properties();
+
+                      try (var in = Files.newInputStream(CONFIG)) {
+                          properties.load(in);
+                      }
+
+                      mode = MathHelper.clamp(
+                              Integer.parseInt(
+                                      properties.getProperty("mode", "0")
+                              ),
+                              0,
+                              5
+                      );
+
+                      quality = MathHelper.clamp(
+                              Integer.parseInt(
+                                      properties.getProperty("quality", "2")
+                              ),
+                              0,
+                              3
+                      );
+
+                      colors = Boolean.parseBoolean(
+                              properties.getProperty("colors", "true")
+                      );
+
+                      particles = Boolean.parseBoolean(
+                              properties.getProperty("particles", "true")
+                      );
+
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+
+              private static final class Menu extends Screen {
+
+                  private Menu() {
+                      super(Text.literal("Seasons Visuals"));
+                  }
+
+                  private void add(
+                          int x,
+                          int y,
+                          int width,
+                          String name,
+                          Runnable action
+                  ) {
+
+                      addDrawableChild(
+                              ButtonWidget.builder(
+                                      Text.literal(name),
+                                      button -> action.run()
+                              ).dimensions(x, y, width, 20).build()
+                      );
+                  }
+
+                  @Override
+                  protected void init() {
+
+                      int x = width / 2;
+                      int y = height / 2 - 67;
+
+                      for (int i = 1; i <= 4; i++) {
+
+                          final int value = i;
+
+                          int bx = x - 112 + ((i - 1) % 2) * 114;
+                          int by = y + ((i - 1) / 2) * 23;
+
+                          String prefix = mode == i ? "§a● " : "";
+
+                          add(
+                                  bx,
+                                  by,
+                                  110,
+                                  prefix + NAMES[i],
+                                  () -> {
+                                      apply(value);
+                                      clearAndInit();
+                                  }
+                          );
+                      }
+
+                      add(
+                              x - 112,
+                              y + 46,
+                              110,
+                              (mode == 0 ? "§a● " : "") + "Автоматически",
+                              () -> {
+                                  apply(0);
+                                  clearAndInit();
+                              }
+                      );
+
+                      add(
+                              x + 2,
+                              y + 46,
+                              110,
+                              (mode == 5 ? "§c● " : "") + "Выключить",
+                              () -> {
+                                  apply(5);
+                                  clearAndInit();
+                              }
+                      );
+
+                      add(
+                              x - 112,
+                              y + 72,
+                              224,
+                              "Качество: §b" + QUALITY[quality],
+                              () -> {
+                                  quality = (quality + 1) % 4;
+                                  save();
+                                  clearAndInit();
+                              }
+                      );
+
+                      add(
+                              x - 112,
+                              y + 95,
+                              110,
+                              "Частицы: " + (particles ? "§aДа" : "§cНет"),
+                              () -> {
+                                  particles = !particles;
+                                  save();
+                                  clearAndInit();
+                              }
+                      );
+
+                      add(
+                              x + 2,
+                              y + 95,
+                              110,
+                              "Цвета: " + (colors ? "§aДа" : "§cНет"),
+                              () -> {
+                                  colors = !colors;
+                                  save();
+                                  reload();
+                                  clearAndInit();
+                              }
+                      );
+
+                      add(
+                              x - 112,
+                              y + 121,
+                              224,
+                              "Готово",
+                              this::close
+                      );
+                  }
+
+                  @Override
+                  public void render(
+                          DrawContext draw,
+                          int mouseX,
+                          int mouseY,
+                          float delta
+                  ) {
+
+                      int x = width / 2;
+                      int y = height / 2;
+
+                      int accent = 0xFF000000 | ACCENTS[season];
+
+                      draw.fill(
+                              0, 0, width, height,
+                              0x85050810
+                      );
+
+                      draw.fill(
+                              x - 126, y - 104,
+                              x + 126, y + 88,
+                              0xF0141724
+                      );
+
+                      draw.fill(
+                              x - 126, y - 104,
+                              x + 126, y - 101,
+                              accent
+                      );
+
+                      draw.fill(
+                              x - 126, y + 86,
+                              x + 126, y + 88,
+                              accent
+                      );
+
+                      draw.drawCenteredTextWithShadow(
+                              textRenderer,
+                              "§lSEASONS  VISUALS",
+                              x,
+                              y - 94,
+                              accent
+                      );
+
+                      draw.drawCenteredTextWithShadow(
+                              textRenderer,
+                              "Текущий сезон: " + NAMES[season],
+                              x,
+                              y - 80,
+                              0xFFE1E4F0
+                      );
+
+                      super.render(draw, mouseX, mouseY, delta);
+                  }
+
+                  @Override
+                  public boolean shouldPause() {
+                      return false;
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile Fabric mod
+        run: gradle clean build --no-daemon --stacktrace
+
+      - name: Verify JAR
+        shell: bash
+        run: |
+          JAR="build/libs/SeasonsVisuals-Fabric-1.20.1-1.0.0.jar"
+          test -f "$JAR"
+          unzip -t "$JAR"
+          jar tf "$JAR" | grep 'fabric.mod.json'
+          jar tf "$JAR" | grep 'ru/seasons/SeasonsVisuals.class'
+          sha256sum "$JAR"
+
+      - name: Upload Seasons Visuals
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeasonsVisuals-Fabric-1.20.1
+          path: build/libs/SeasonsVisuals-Fabric-1.20.1-1.0.0.jar
+          if-no-files-found: error
+          retention-days: 30
